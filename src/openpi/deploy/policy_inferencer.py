@@ -18,6 +18,27 @@ from openpi.deploy.protocol import send_frame
 from openpi.policies.brainco_cameras import resolve_camera_bindings
 
 
+
+def _maybe_prefer_cpu_jax_for_fast_pi05(checkpoint: Path) -> None:
+    import os  # noqa: PLC0415
+    if os.environ.get("BRAINCO_IL_FAST", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    cfg_path = checkpoint / "train_config.yaml"
+    if not cfg_path.is_file():
+        return
+    try:
+        txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return
+    is_pi05 = any(k in txt for k in ("model_type: pi05", "model_type: 'pi05'", "pi05: true"))
+    has_2b = ("paligemma_variant: gemma_2b" in txt and "gemma_2b_lora" not in txt)
+    has_300m = ("action_expert_variant: gemma_300m" in txt and "gemma_300m_lora" not in txt)
+    if is_pi05 and has_2b and has_300m:
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(Path.home() / ".cache" / "brainco_il_rba_inductor"))
+        os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+
+
 class _ValidateImages:
     def __call__(self, data: dict[str, Any]) -> dict[str, Any]:
         for key in (
@@ -69,6 +90,7 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
                 if policy is None:
                     # Keep DESCRIBE lightweight: importing JAX/model modules is
                     # intentionally delayed until the LOAD phase.
+                    _maybe_prefer_cpu_jax_for_fast_pi05(checkpoint)
                     from openpi import transforms  # noqa: PLC0415
                     from openpi.policies import policy_config  # noqa: PLC0415
                     from openpi.training import config_io  # noqa: PLC0415
