@@ -867,6 +867,41 @@ class _VelocityStepParam(nn.Module):
         return self.action_out_proj(h).to(torch.float32)
 
 
+class _VelocityStepPrefix(nn.Module):
+    """Select clean versus step modulation inside each compiled block."""
+
+    def __init__(self, action_core: _Pi05ActionExpertCore) -> None:
+        super().__init__()
+        self.core = action_core
+
+    def forward(
+        self, x_t: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, pre_len: torch.Tensor,
+        cos: torch.Tensor, sin: torch.Tensor, prefix_mask_bool: torch.Tensor,
+        pa_s: torch.Tensor, pa_sh: torch.Tensor, pa_g: torch.Tensor,
+        pf_s: torch.Tensor, pf_sh: torch.Tensor, pf_g: torch.Tensor,
+        fn_s: torch.Tensor, fn_sh: torch.Tensor,
+    ) -> torch.Tensor:
+        ac = self.core
+        h = ac.action_in_proj(x_t.to(torch.bfloat16))
+        # Index before broadcasting so Inductor can fuse each selection into its consumer.
+        for layer, block in enumerate(ac.blocks):
+            h = block(
+                h, k_cache[layer], v_cache[layer], pre_len, cos, sin,
+                torch.where(prefix_mask_bool, ac.clean_pa_scale_p1[layer], pa_s[layer]),
+                torch.where(prefix_mask_bool, ac.clean_pa_shift[layer], pa_sh[layer]),
+                torch.where(prefix_mask_bool, ac.clean_pa_gate[layer], pa_g[layer]),
+                torch.where(prefix_mask_bool, ac.clean_pf_scale_p1[layer], pf_s[layer]),
+                torch.where(prefix_mask_bool, ac.clean_pf_shift[layer], pf_sh[layer]),
+                torch.where(prefix_mask_bool, ac.clean_pf_gate[layer], pf_g[layer]),
+            )
+        h = _adarmsnorm_gemma(
+            h,
+            torch.where(prefix_mask_bool, ac.clean_fn_scale_p1, fn_s),
+            torch.where(prefix_mask_bool, ac.clean_fn_shift, fn_sh),
+        )
+        return ac.action_out_proj(h).to(torch.float32)
+
+
 class FastPi05Engine:
     def __init__(
         self,
@@ -910,12 +945,12 @@ class FastPi05Engine:
             self._prefix_fn = torch.compile(self.prefix_core, mode=compile_mode, fullgraph=True)
             self._vel_fn = torch.compile(self._vel_step_mod, mode=compile_mode, fullgraph=True)
             self._vel_prefix_fn = torch.compile(
-                _VelocityStepParam(self.action_core).eval(), mode=compile_mode, fullgraph=True
+                _VelocityStepPrefix(self.action_core).eval(), mode=compile_mode, fullgraph=True
             )
         else:
             self._prefix_fn = self.prefix_core
             self._vel_fn = self._vel_step_mod
-            self._vel_prefix_fn = _VelocityStepParam(self.action_core).eval()
+            self._vel_prefix_fn = _VelocityStepPrefix(self.action_core).eval()
 
         self._std_graph: Optional[dict[str, Any]] = None
         self._rtc_graph: Optional[dict[str, Any]] = None
@@ -970,9 +1005,14 @@ class FastPi05Engine:
         k_cache, v_cache = self._prefix_fn(imgs, tok_ids, pre_len)
         cos, sin = self.action_core.suffix_rope(pre_len)
         x_t = torch.where(prefix_mask_bool, prev_act, noise)
+        ac = self.action_core
         for step_idx in range(self.num_steps):
-            mods = self.action_core.step_modulation(step_idx, prefix_mask_bool)
-            v_t = self._vel_prefix_fn(x_t, k_cache, v_cache, pre_len, cos, sin, *mods)
+            v_t = self._vel_prefix_fn(
+                x_t, k_cache, v_cache, pre_len, cos, sin, prefix_mask_bool,
+                ac.pa_scale_p1[step_idx], ac.pa_shift[step_idx], ac.pa_gate[step_idx],
+                ac.pf_scale_p1[step_idx], ac.pf_shift[step_idx], ac.pf_gate[step_idx],
+                ac.fn_scale_p1[step_idx], ac.fn_shift[step_idx],
+            )
             x_t = torch.where(prefix_mask_bool, prev_act, x_t + self.dt * v_t)
         return x_t
 
