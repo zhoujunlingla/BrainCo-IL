@@ -52,6 +52,27 @@ class _ValidateImages:
         return data
 
 
+def _read_training_time_rtc_meta(checkpoint: Path) -> dict[str, Any]:
+    """Read the checkpoint capability without importing model or training code."""
+    import yaml  # noqa: PLC0415
+
+    def fields(node):
+        return node.get("fields", node) if isinstance(node, dict) else {}
+
+    for root in (checkpoint, checkpoint.parent):
+        path = root / "train_config.yaml"
+        if path.is_file():
+            payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            train = fields(payload.get("train_config", payload))
+            model = fields(train.get("model"))
+            rtc = fields(model.get("training_time_rtc"))
+            if rtc.get("enabled") is True:
+                return {"enabled": True, "max_delay": int(rtc.get("max_delay", 16)),
+                        "clean_time": float(rtc.get("clean_time", 0.0))}
+            break
+    return {"enabled": False}
+
+
 def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> None:
     checkpoint = Path(checkpoint).expanduser().resolve()
     protocol_in = sys.stdin.buffer if protocol_in is None else protocol_in
@@ -74,16 +95,25 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
         try:
             if message_type == "DESCRIBE":
                 strategies = list(contract.get("inference_strategies", ["standard"]))
+                caps = {
+                    "inference_strategies": strategies,
+                    "rtc_modes": ["guided"] if "rtc" in strategies else [],
+                    "rtc_schedules": ["exp"] if "rtc" in strategies else [],
+                }
+                if "rtc" in strategies:
+                    tt_rtc = _read_training_time_rtc_meta(checkpoint)
+                    if tt_rtc["enabled"]:
+                        caps.update(
+                            rtc_modes=["training_time_hard_prefix", "guided"],
+                            rtc_default_mode="training_time_hard_prefix",
+                            rtc_max_delay_steps=int(tt_rtc["max_delay"]),
+                        )
                 send_frame(
                     protocol_out,
                     {
                         "type": "CONTRACT",
                         "contract": contract,
-                        "capabilities": {
-                            "inference_strategies": strategies,
-                            "rtc_modes": ["guided"] if "rtc" in strategies else [],
-                            "rtc_schedules": ["exp"] if "rtc" in strategies else [],
-                        },
+                        "capabilities": caps,
                     },
                 )
             elif message_type == "LOAD":
@@ -138,7 +168,7 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
                     result = policy.infer(observation)
                 if inference_strategy == "rtc" and not rtc_warmed:
                     # The first request has no previous chunk.  Compile the RTC
-                    # VJP path before the first chunk is released to the actor,
+                    # mode selected at LOAD before releasing the first chunk,
                     # while startup is still stationary, and discard its output.
                     policy.infer_rtc(
                         observation,
@@ -251,7 +281,12 @@ def _parse_inference_config(payload: Any, policy, train_config):
     from openpi.policies.rtc import RTCConfig  # noqa: PLC0415
 
     rtc_payload = dict(payload.get("rtc", {}) or {})
+    training_rtc = getattr(train_config.model, "training_time_rtc", None)
+    enabled = getattr(training_rtc, "enabled", False)
     rtc_config = RTCConfig(
+        mode=str(rtc_payload.get("mode", "auto")),
+        max_delay_steps=training_rtc.max_delay if enabled else rtc_payload.get("max_delay_steps"),
+        clean_time=training_rtc.clean_time if enabled else float(rtc_payload.get("clean_time", 0.0)),
         prefix_horizon=int(rtc_payload.get("prefix_horizon", 8)),
         max_guidance_weight=float(rtc_payload.get("max_guidance_weight", 5.0)),
         schedule=str(rtc_payload.get("schedule", "exp")),
@@ -260,6 +295,9 @@ def _parse_inference_config(payload: Any, policy, train_config):
     initial_delay_steps = int(rtc_payload.get("initial_delay_steps", 0))
     if initial_delay_steps < 0:
         raise ValueError("RTC initial_delay_steps must be >= 0")
+    if rtc_config.mode == "training_time_hard_prefix" or (rtc_config.mode == "auto" and enabled):
+        if rtc_config.max_delay_steps is not None and initial_delay_steps > rtc_config.max_delay_steps:
+            raise ValueError("RTC initial_delay_steps exceeds max_delay_steps")
     return strategy, rtc_config, initial_delay_steps
 
 

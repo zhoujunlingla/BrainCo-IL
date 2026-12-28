@@ -16,6 +16,7 @@ from typing_extensions import override
 
 from openpi.models import model as _model
 from openpi.models import pi0_config
+from openpi.models import rtc_training
 import openpi.models.gemma as _gemma
 import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
@@ -51,8 +52,8 @@ def make_attn_mask(input_mask, mask_ar):
 
 @at.typecheck
 def posemb_sincos(
-    pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
-) -> at.Float[at.Array, "b {embedding_dim}"]:
+    pos: at.Real[at.Array, "*b"], embedding_dim: int, min_period: float, max_period: float
+) -> at.Float[at.Array, "*b {embedding_dim}"]:
     """为标量位置计算正弦/余弦位置编码向量."""
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
@@ -60,7 +61,7 @@ def posemb_sincos(
     fraction = jnp.linspace(0.0, 1.0, embedding_dim // 2)
     period = min_period * (max_period / min_period) ** fraction
     sinusoid_input = jnp.einsum(
-        "i,j->ij",
+        "...,j->...j",
         pos,
         1.0 / period * 2 * jnp.pi,
         precision=jax.lax.Precision.HIGHEST,
@@ -72,6 +73,7 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.training_time_rtc = config.training_time_rtc
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO:将 Gemma 改写为 NNX;当前先通过 bridge 接入.
@@ -201,7 +203,9 @@ class Pi0(_model.BaseModel):
             adarms_cond = time_emb
         else:
             # PI0 不使用 adaRMS,而是通过 MLP 融合 timestep 与 action 信息.
-            time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
+            time_tokens = time_emb
+            if time_emb.ndim == 2:
+                time_tokens = einops.repeat(time_emb, "b emb -> b s emb", s=self.action_horizon)
             action_time_tokens = jnp.concatenate([action_tokens, time_tokens], axis=-1)
             action_time_tokens = self.action_time_mlp_in(action_time_tokens)
             action_time_tokens = nnx.swish(action_time_tokens)
@@ -219,19 +223,38 @@ class Pi0(_model.BaseModel):
 
     @override
     def compute_loss(
-        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
+        self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *,
+        train: bool = False, rtc_delays=None,
     ) -> at.Float[at.Array, "*b ah"]:
         # Flow matching 让网络在 action 与 noise 的插值点上预测速度场,
         # 目标方向由真实 action 指向采样 noise.
-        preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
+        use_rtc = self.training_time_rtc.enabled or rtc_delays is not None
+        if use_rtc:
+            preprocess_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
+        else:
+            preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
         batch_shape = actions.shape[:-2]
         noise = jax.random.normal(noise_rng, actions.shape)
         time = jax.random.beta(time_rng, 1.5, 1, batch_shape) * 0.999 + 0.001
-        time_expanded = time[..., None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
+        if use_rtc:
+            if rtc_delays is not None:
+                delays = jnp.asarray(rtc_delays, dtype=jnp.int32)
+            elif train:
+                delays = rtc_training.sample_inference_delays(
+                    delay_rng, batch_shape, self.action_horizon, self.training_time_rtc
+                )
+            else:
+                delays = jnp.zeros(batch_shape, dtype=jnp.int32)
+            flow = rtc_training.prepare_rtc_flow_targets(
+                actions, noise, time, delays, clean_time=self.training_time_rtc.clean_time
+            )
+            x_t, time, u_t = flow.x_t, flow.timestep, flow.u_t
+        else:
+            time_expanded = time[..., None, None]
+            x_t = time_expanded * noise + (1 - time_expanded) * actions
+            u_t = noise - actions
 
         # 训练时将 prefix 与 suffix 拼接,执行一次完整前向.
         prefix_tokens, prefix_mask_tokens, prefix_ar_mask = self.embed_prefix(observation)
@@ -245,6 +268,8 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
+        if use_rtc:
+            return rtc_training.masked_rtc_step_loss(v_t, flow.u_t, flow.loss_mask)
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
     @override
@@ -313,6 +338,53 @@ class Pi0(_model.BaseModel):
 
         denoised_actions, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
         return denoised_actions
+
+    def sample_actions_rtc_prefix(
+        self,
+        rng: at.KeyArrayLike,
+        observation: _model.Observation,
+        previous_actions: at.Float[at.Array, "b ah ad"],
+        prefix_mask: at.Bool[at.Array, "b ah"],
+        *,
+        clean_time: float = 0.0,
+        num_steps: int | at.Int[at.Array, ""] = 10,
+        noise: at.Float[at.Array, "b ah ad"] | None = None,
+    ) -> _model.Actions:
+        """Integrate only the suffix, conditioning on clean action tokens at every step."""
+        observation = _model.preprocess_observation(None, observation, train=False)
+        dt = -1.0 / num_steps
+        batch_size = observation.state.shape[0]
+        if noise is None:
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+
+        prefix_tokens, obs_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(obs_mask, prefix_ar_mask)
+        positions = jnp.cumsum(obs_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        initial = jnp.where(prefix_mask[..., None], previous_actions, noise)
+
+        def step(carry):
+            x_t, step_t = carry
+            token_t = jnp.where(prefix_mask, clean_time, step_t)
+            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, token_t)
+            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+            prefix_to_suffix_mask = einops.repeat(obs_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+            full_attn_mask = jnp.concatenate([prefix_to_suffix_mask, suffix_attn_mask], axis=-1)
+            suffix_positions = jnp.sum(obs_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=suffix_positions,
+                kv_cache=kv_cache,
+                adarms_cond=[None, adarms_cond],
+            )
+            assert prefix_out is None
+            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            x_t = jnp.where(prefix_mask[..., None], previous_actions, x_t + dt * v_t)
+            return x_t, step_t + dt
+
+        actions, _ = jax.lax.while_loop(lambda carry: carry[1] >= -dt / 2, step, (initial, 1.0))
+        return actions
 
     def sample_actions_rtc(
         self,

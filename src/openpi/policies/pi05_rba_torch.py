@@ -48,6 +48,7 @@ import triton
 import triton.language as tl
 
 from openpi import transforms as _transforms
+from openpi.models.rtc_training import TrainingTimeRTCConfig, build_hard_prefix_mask
 from openpi.policies.rtc import RTCConfig
 from openpi.policies.rtc import build_exp_prefix_weights
 
@@ -754,7 +755,7 @@ class _Pi05PrefixCore(nn.Module):
 
 
 class _Pi05ActionExpertCore(nn.Module):
-    def __init__(self, params: dict[str, Any], device: torch.device, *, action_horizon: int = 32, num_steps: int = 10) -> None:
+    def __init__(self, params: dict[str, Any], device: torch.device, *, action_horizon: int = 32, num_steps: int = 10, clean_time: float = 0.0) -> None:
         super().__init__()
         self.action_horizon = action_horizon
         self.num_steps = num_steps
@@ -771,7 +772,7 @@ class _Pi05ActionExpertCore(nn.Module):
             frac = torch.linspace(0.0, 1.0, 512, device=device, dtype=torch.float64)
             inv_period_2pi = (2.0 * math.pi / (4e-3 * (4.0 / 4e-3) ** frac)).to(torch.float32)
             dt = -1.0 / num_steps
-            ts = torch.tensor([1.0 + i * dt for i in range(num_steps)], device=device, dtype=torch.float32)
+            ts = torch.tensor([1.0 + i * dt for i in range(num_steps)] + [clean_time], device=device, dtype=torch.float32)
             sin_in = ts[:, None] * inv_period_2pi[None, :]
             t_emb = F.silu(F.linear(torch.cat((torch.sin(sin_in), torch.cos(sin_in)), dim=-1), t_in_w, t_in_b))
             adarms_cond = F.silu(F.linear(t_emb, t_out_w, t_out_b)).to(torch.bfloat16)
@@ -791,14 +792,19 @@ class _Pi05ActionExpertCore(nn.Module):
             pf_s, pf_sh, pf_g = pf_mod.chunk(3, dim=-1)
             fn_s, fn_sh, _ = fn_mod.chunk(3, dim=-1)
 
-            self.register_buffer("pa_scale_p1", (1.0 + pa_s).unsqueeze(2).contiguous())
-            self.register_buffer("pa_shift", pa_sh.unsqueeze(2).contiguous())
-            self.register_buffer("pa_gate", pa_g.to(torch.bfloat16).unsqueeze(2).contiguous())
-            self.register_buffer("pf_scale_p1", (1.0 + pf_s).unsqueeze(2).contiguous())
-            self.register_buffer("pf_shift", pf_sh.unsqueeze(2).contiguous())
-            self.register_buffer("pf_gate", pf_g.to(torch.bfloat16).unsqueeze(2).contiguous())
-            self.register_buffer("fn_scale_p1", (1.0 + fn_s).unsqueeze(1).contiguous())
-            self.register_buffer("fn_shift", fn_sh.unsqueeze(1).contiguous())
+            # Last row is the clean-time projection, shared by all delay masks.
+            def register_modulation(name, values):
+                self.register_buffer(name, values[:-1].contiguous())
+                self.register_buffer("clean_" + name, values[-1].contiguous(), persistent=False)
+
+            register_modulation("pa_scale_p1", (1.0 + pa_s).unsqueeze(2))
+            register_modulation("pa_shift", pa_sh.unsqueeze(2))
+            register_modulation("pa_gate", pa_g.to(torch.bfloat16).unsqueeze(2))
+            register_modulation("pf_scale_p1", (1.0 + pf_s).unsqueeze(2))
+            register_modulation("pf_shift", pf_sh.unsqueeze(2))
+            register_modulation("pf_gate", pf_g.to(torch.bfloat16).unsqueeze(2))
+            register_modulation("fn_scale_p1", (1.0 + fn_s).unsqueeze(1))
+            register_modulation("fn_shift", fn_sh.unsqueeze(1))
 
             freq_exp = (2.0 / 256.0) * torch.arange(128, device=device, dtype=torch.float32)
             self.register_buffer("rope_inv_ts", (1.0 / (10_000.0 ** freq_exp)).view(1, 1, 128).contiguous())
@@ -809,13 +815,34 @@ class _Pi05ActionExpertCore(nn.Module):
         rad = pos * self.rope_inv_ts
         return torch.cos(rad), torch.sin(rad)
 
-    def velocity_masked(self, x_t: torch.Tensor, step_idx: int, k_cache: torch.Tensor, v_cache: torch.Tensor, attn_mask: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def step_modulation(self, step_idx, prefix_mask_bool=None):
+        if prefix_mask_bool is None:
+            return (
+                self.pa_scale_p1[step_idx], self.pa_shift[step_idx], self.pa_gate[step_idx],
+                self.pf_scale_p1[step_idx], self.pf_shift[step_idx], self.pf_gate[step_idx],
+                self.fn_scale_p1[step_idx], self.fn_shift[step_idx],
+            )
+        # [H, 1] selects tokens, with an extra leading axis for the 18 layers.
+        layers = prefix_mask_bool[None]
+        return (
+            torch.where(layers, self.clean_pa_scale_p1, self.pa_scale_p1[step_idx]),
+            torch.where(layers, self.clean_pa_shift, self.pa_shift[step_idx]),
+            torch.where(layers, self.clean_pa_gate, self.pa_gate[step_idx]),
+            torch.where(layers, self.clean_pf_scale_p1, self.pf_scale_p1[step_idx]),
+            torch.where(layers, self.clean_pf_shift, self.pf_shift[step_idx]),
+            torch.where(layers, self.clean_pf_gate, self.pf_gate[step_idx]),
+            torch.where(prefix_mask_bool, self.clean_fn_scale_p1, self.fn_scale_p1[step_idx]),
+            torch.where(prefix_mask_bool, self.clean_fn_shift, self.fn_shift[step_idx]),
+        )
+
+    def velocity_masked(
+        self, x_t, step_idx, k_cache, v_cache, attn_mask, cos, sin, prefix_mask_bool=None
+    ) -> torch.Tensor:
         h = self.action_in_proj(x_t.to(torch.bfloat16))
-        pa_s, pa_sh, pa_g = self.pa_scale_p1[step_idx], self.pa_shift[step_idx], self.pa_gate[step_idx]
-        pf_s, pf_sh, pf_g = self.pf_scale_p1[step_idx], self.pf_shift[step_idx], self.pf_gate[step_idx]
+        pa_s, pa_sh, pa_g, pf_s, pf_sh, pf_g, fn_s, fn_sh = self.step_modulation(step_idx, prefix_mask_bool)
         for l, blk in enumerate(self.blocks):
             h = blk.forward_masked(h, k_cache[l], v_cache[l], attn_mask, cos, sin, pa_s[l], pa_sh[l], pa_g[l], pf_s[l], pf_sh[l], pf_g[l])
-        h = _adarmsnorm_gemma(h, self.fn_scale_p1[step_idx], self.fn_shift[step_idx])
+        h = _adarmsnorm_gemma(h, fn_s, fn_sh)
         return self.action_out_proj(h).to(torch.float32)
 
 
@@ -854,6 +881,7 @@ class FastPi05Engine:
         fp8_llm: bool = True,
         compile_mode: str = "default",
         use_cuda_graph: bool = True,
+        clean_time: float = 0.0,
     ) -> None:
         torch.set_float32_matmul_precision("high")
         self.device = torch.device(device)
@@ -866,7 +894,9 @@ class FastPi05Engine:
         self.precision = "fp8" if (fp8_siglip or fp8_llm) else "bf16"
 
         self.prefix_core = _Pi05PrefixCore(params, self.device, max_token_len=max_token_len, fp8_siglip=fp8_siglip, fp8_llm=fp8_llm).eval()
-        self.action_core = _Pi05ActionExpertCore(params, self.device, action_horizon=action_horizon, num_steps=num_steps).eval()
+        self.action_core = _Pi05ActionExpertCore(
+            params, self.device, action_horizon=action_horizon, num_steps=num_steps, clean_time=clean_time
+        ).eval()
 
         eps = float(np.finfo(np.float32).eps)
         self.ts = [1.0 + i * self.dt for i in range(num_steps)]
@@ -879,16 +909,22 @@ class FastPi05Engine:
         if compile_mode != "off":
             self._prefix_fn = torch.compile(self.prefix_core, mode=compile_mode, fullgraph=True)
             self._vel_fn = torch.compile(self._vel_step_mod, mode=compile_mode, fullgraph=True)
+            self._vel_prefix_fn = torch.compile(
+                _VelocityStepParam(self.action_core).eval(), mode=compile_mode, fullgraph=True
+            )
         else:
             self._prefix_fn = self.prefix_core
             self._vel_fn = self._vel_step_mod
+            self._vel_prefix_fn = _VelocityStepParam(self.action_core).eval()
 
         self._std_graph: Optional[dict[str, Any]] = None
         self._rtc_graph: Optional[dict[str, Any]] = None
+        self._rtc_prefix_graph: Optional[dict[str, Any]] = None
         self._pin_tok = torch.empty((max_token_len,), dtype=torch.int64, pin_memory=True)
         self._pin_noise = torch.empty((action_horizon, action_dim), dtype=torch.float32, pin_memory=True)
         self._pin_prev = torch.empty((action_horizon, action_dim), dtype=torch.float32, pin_memory=True)
         self._pin_w = torch.empty((action_horizon, 1), dtype=torch.float32, pin_memory=True)
+        self._pin_mask = torch.empty((action_horizon, 1), dtype=torch.bool, pin_memory=True)
         self._img_buf = torch.full((3, 3, 224, 224), -1.0, device=self.device, dtype=torch.float32)
 
     def _run_std_ungraphed(self, imgs: torch.Tensor, tok_ids: torch.Tensor, pre_len: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
@@ -928,6 +964,40 @@ class FastPi05Engine:
             g_w = torch.minimum(mgw, self.raw_ws[s_idx])
             x_t = x_t + self.dt * (v_t.detach() - g_w * corr.detach())
         return x_t
+
+    @torch.no_grad()
+    def _run_rtc_prefix_ungraphed(self, imgs, tok_ids, pre_len, noise, prev_act, prefix_mask_bool):
+        k_cache, v_cache = self._prefix_fn(imgs, tok_ids, pre_len)
+        cos, sin = self.action_core.suffix_rope(pre_len)
+        x_t = torch.where(prefix_mask_bool, prev_act, noise)
+        for step_idx in range(self.num_steps):
+            mods = self.action_core.step_modulation(step_idx, prefix_mask_bool)
+            v_t = self._vel_prefix_fn(x_t, k_cache, v_cache, pre_len, cos, sin, *mods)
+            x_t = torch.where(prefix_mask_bool, prev_act, x_t + self.dt * v_t)
+        return x_t
+
+    def warmup_rtc_prefix(self) -> None:
+        if self._rtc_prefix_graph is not None:
+            return
+        s_imgs = torch.zeros((3, 3, 224, 224), device=self.device, dtype=torch.float32)
+        s_tok = torch.zeros((self.max_token_len,), device=self.device, dtype=torch.int64)
+        s_len = torch.tensor([768 + min(192, self.max_token_len)], device=self.device, dtype=torch.int32)
+        s_noise = torch.zeros((self.action_horizon, self.action_dim), device=self.device, dtype=torch.float32)
+        s_prev = torch.zeros((self.action_horizon, self.action_dim), device=self.device, dtype=torch.float32)
+        s_mask = torch.zeros((self.action_horizon, 1), device=self.device, dtype=torch.bool)
+        stream = torch.cuda.Stream(self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.no_grad(), torch.cuda.stream(stream):
+            for _ in range(3):
+                _ = self._run_rtc_prefix_ungraphed(s_imgs, s_tok, s_len, s_noise, s_prev, s_mask)
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        torch.cuda.synchronize(self.device)
+        if self.use_cuda_graph:
+            g = torch.cuda.CUDAGraph()
+            with torch.no_grad(), torch.cuda.graph(g, stream=stream):
+                s_out = self._run_rtc_prefix_ungraphed(s_imgs, s_tok, s_len, s_noise, s_prev, s_mask)
+            torch.cuda.synchronize(self.device)
+            self._rtc_prefix_graph = dict(g=g, imgs=s_imgs, tok=s_tok, pre_len=s_len, noise=s_noise, prev=s_prev, mask=s_mask, out=s_out)
 
     def warmup_std(self) -> None:
         if self._std_graph is not None:
@@ -1053,6 +1123,31 @@ class FastPi05Engine:
         mgw_t = torch.tensor(float(max_guidance_weight), device=self.device, dtype=torch.float32)
         return self._run_rtc_ungraphed(imgs_gpu, tok_t, pre_t, noise_t, prev_t, w_t, mgw_t).detach().cpu().numpy()
 
+    @torch.no_grad()
+    def infer_rtc_prefix(self, imgs_gpu: torch.Tensor, tok_ids_np: np.ndarray, valid_pre_len: int, noise_np: np.ndarray, prev_norm_np: np.ndarray, prefix_mask_np: np.ndarray) -> np.ndarray:
+        self._pin_tok.copy_(torch.from_numpy(tok_ids_np))
+        self._pin_noise.copy_(torch.from_numpy(noise_np))
+        self._pin_prev.copy_(torch.from_numpy(prev_norm_np))
+        self._pin_mask.copy_(torch.from_numpy(prefix_mask_np.reshape(self.action_horizon, 1)))
+        if self.use_cuda_graph:
+            if self._rtc_prefix_graph is None:
+                self.warmup_rtc_prefix()
+            e = self._rtc_prefix_graph
+            e["imgs"].copy_(imgs_gpu, non_blocking=True)
+            e["tok"].copy_(self._pin_tok, non_blocking=True)
+            e["pre_len"].fill_(int(valid_pre_len))
+            e["noise"].copy_(self._pin_noise, non_blocking=True)
+            e["prev"].copy_(self._pin_prev, non_blocking=True)
+            e["mask"].copy_(self._pin_mask, non_blocking=True)
+            e["g"].replay()
+            return e["out"].detach().to(device="cpu", dtype=torch.float32).numpy()
+        tok_t = self._pin_tok.to(self.device, non_blocking=True)
+        pre_t = torch.tensor([int(valid_pre_len)], device=self.device, dtype=torch.int32)
+        noise_t = self._pin_noise.to(self.device, non_blocking=True)
+        prev_t = self._pin_prev.to(self.device, non_blocking=True)
+        mask_t = self._pin_mask.to(self.device, non_blocking=True)
+        return self._run_rtc_prefix_ungraphed(imgs_gpu, tok_t, pre_t, noise_t, prev_t, mask_t).detach().cpu().numpy()
+
     def infer_masked_fallback(
         self,
         imgs_gpu: torch.Tensor,
@@ -1064,6 +1159,7 @@ class FastPi05Engine:
         prev_norm_np: Optional[np.ndarray] = None,
         prefix_w_np: Optional[np.ndarray] = None,
         max_guidance_weight: float = 5.0,
+        prefix_mask_np: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Exact masked eager fallback when camera or prompt masks are non-contiguous."""
         img_m = torch.from_numpy(img_masks_np).to(device=self.device, dtype=torch.bool)
@@ -1078,6 +1174,19 @@ class FastPi05Engine:
             attn_mask = torch.cat((pre_broad, suf_ones), dim=-1)
 
         x_t = torch.from_numpy(noise_np).to(device=self.device, dtype=torch.float32)
+        if prefix_mask_np is not None:
+            if prev_norm_np is None:
+                raise ValueError("previous actions required for hard prefix RTC")
+            with torch.no_grad():
+                prev_t = torch.from_numpy(prev_norm_np).to(device=self.device, dtype=torch.float32)
+                mask = torch.from_numpy(prefix_mask_np).to(device=self.device, dtype=torch.bool).view(-1, 1)
+                x_t = torch.where(mask, prev_t, x_t)
+                for s_idx in range(self.num_steps):
+                    v_t = self.action_core.velocity_masked(
+                        x_t, s_idx, k_cache, v_cache, attn_mask, cos, sin, prefix_mask_bool=mask
+                    )
+                    x_t = torch.where(mask, prev_t, x_t + self.dt * v_t)
+                return x_t.cpu().numpy()
         if prev_norm_np is None:
             with torch.no_grad():
                 for s_idx in range(self.num_steps):
@@ -1118,6 +1227,7 @@ class FastPi05Policy:
         metadata: dict[str, Any] | None = None,
         gpu_resize: bool = True,
         seed: int = 0,
+        training_time_rtc: TrainingTimeRTCConfig | None = None,
     ) -> None:
         filtered_in = [
             t for t in transforms
@@ -1128,6 +1238,7 @@ class FastPi05Policy:
         self._sample_kwargs = dict(sample_kwargs or {})
         self._metadata = dict(metadata or {})
         self._engine = engine
+        self._training_time_rtc = training_time_rtc
         self._action_horizon = int(engine.action_horizon)
         self._action_dim = int(engine.action_dim)
         self._np_rng = np.random.default_rng(seed)
@@ -1189,6 +1300,10 @@ class FastPi05Policy:
         noise: np.ndarray | None = None,
     ) -> dict:
         rtc_config.validate(self._action_horizon)
+        mode = rtc_config.mode if rtc_config.mode != "auto" else self.default_rtc_mode
+        hard = mode == "training_time_hard_prefix"
+        if hard:
+            rtc_config.validate_delay(inference_delay, self._training_time_rtc)
         previous_actions = np.asarray(previous_actions, dtype=np.float32)
         if previous_actions.ndim != 2 or previous_actions.shape[1] != self._action_dim:
             raise ValueError(
@@ -1205,20 +1320,32 @@ class FastPi05Policy:
         available = min(transformed_previous.shape[0], self._action_horizon)
         padded_previous = np.zeros((self._action_horizon, self._action_dim), dtype=np.float32)
         padded_previous[:available] = transformed_previous[:available]
-        prefix_weights = np.ascontiguousarray(
-            build_exp_prefix_weights(
-                action_horizon=self._action_horizon,
-                inference_delay=inference_delay,
-                prefix_horizon=rtc_config.prefix_horizon,
-                available_prefix_steps=available,
-            ),
-            dtype=np.float32,
-        )
+        if hard:
+            prefix_mask, eff_delay = build_hard_prefix_mask(self._action_horizon, inference_delay, available)
+        else:
+            prefix_weights = np.ascontiguousarray(
+                build_exp_prefix_weights(
+                    action_horizon=self._action_horizon,
+                    inference_delay=inference_delay,
+                    prefix_horizon=rtc_config.prefix_horizon,
+                    available_prefix_steps=available,
+                ),
+                dtype=np.float32,
+            )
         noise_np = self._sample_noise(noise)
 
         start_time = time.monotonic()
         imgs_gpu, img_masks, tok_ids, tok_mask, is_contig, valid_pre_len = self._prepare_inputs(inputs)
-        if is_contig:
+        if hard and is_contig:
+            actions = self._engine.infer_rtc_prefix(
+                imgs_gpu, tok_ids, valid_pre_len, noise_np, padded_previous, prefix_mask
+            )
+        elif hard:
+            actions = self._engine.infer_masked_fallback(
+                imgs_gpu, img_masks, tok_ids, tok_mask, noise_np,
+                prev_norm_np=padded_previous, prefix_mask_np=prefix_mask,
+            )
+        elif is_contig:
             actions = self._engine.infer_rtc(
                 imgs_gpu, tok_ids, valid_pre_len, noise_np,
                 padded_previous, prefix_weights, float(rtc_config.max_guidance_weight),
@@ -1236,13 +1363,22 @@ class FastPi05Policy:
             "actions": np.asarray(actions, dtype=np.float32),
         }
         outputs = self._output_transform(outputs)
+        if hard and eff_delay > 0:
+            outputs["actions"] = np.array(outputs["actions"], copy=True)
+            outputs["actions"][:eff_delay] = previous_actions[:eff_delay]
         outputs["policy_timing"] = {
+            "rtc_mode": mode,
+            **({"rtc_effective_delay_steps": eff_delay} if hard else {}),
             "infer_ms": model_time * 1000.0,
             "rtc_inference_delay_steps": int(inference_delay),
             "rtc_prefix_steps": int(available),
             "engine": f"rba_torch_{self._engine.precision}",
         }
         return outputs
+
+    @property
+    def default_rtc_mode(self) -> str:
+        return "training_time_hard_prefix" if getattr(self._training_time_rtc, "enabled", False) else "guided"
 
     @property
     def supports_rtc(self) -> bool:
@@ -1273,6 +1409,7 @@ def create_fast_pi05_policy(
 
     t0 = time.perf_counter()
     params = _model.restore_params(checkpoint_dir / "params", restore_type=np.ndarray, dtype=None)
+    training_rtc = getattr(train_config.model, "training_time_rtc", None)
     engine = FastPi05Engine(
         params,
         device="cuda:0",
@@ -1284,6 +1421,7 @@ def create_fast_pi05_policy(
         fp8_llm=use_fp8,
         compile_mode=compile_mode,
         use_cuda_graph=use_cg,
+        clean_time=getattr(training_rtc, "clean_time", 0.0),
     )
     del params
     logger.info(
@@ -1298,4 +1436,5 @@ def create_fast_pi05_policy(
         sample_kwargs=sample_kwargs,
         metadata=metadata,
         gpu_resize=gpu_resize,
+        training_time_rtc=training_rtc,
     )
