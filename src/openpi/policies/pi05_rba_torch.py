@@ -570,7 +570,7 @@ class _PaliGemmaPrefixBlock(nn.Module):
             self.gate_up = _RbaLinear(wg, None, fp8=fp8, out_fp16=fp8)
             self.down_proj = _RbaLinear(wl, None, fp8=fp8, out_fp16=fp8)
 
-    def forward(self, x_sd: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cu_seq: torch.Tensor) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+    def forward(self, x_sd: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cu_seq: torch.Tensor, valid_mask: torch.Tensor) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
         s = x_sd.shape[0]
         xn = _rmsnorm_gemma(x_sd, self.norm1_p1)
         if self.is_last:
@@ -584,6 +584,7 @@ class _PaliGemmaPrefixBlock(nn.Module):
         v_1 = v.view(s, 1, 256).contiguous()
 
         attn_out = _varlen_flash_gqa(q, k, v_1, cu_seq).reshape(s, 2048)
+        attn_out = torch.where(valid_mask, attn_out, 0.0)
         x_sd = x_sd + self.o_proj(attn_out)
         xn2 = _rmsnorm_gemma(x_sd, self.norm2_p1)
         g, u = self.gate_up(xn2).chunk(2, dim=-1)
@@ -697,6 +698,7 @@ class _Pi05PrefixCore(nn.Module):
         super().__init__()
         self.max_token_len = max_token_len
         self.total_prefix_len = 768 + max_token_len
+        self.register_buffer("prefix_idx", torch.arange(self.total_prefix_len, device=device, dtype=torch.int32))
         img_p = params["PaliGemma"]["img"]
         self.register_buffer("patch_w", _orbax_to_torch_f32(img_p["embedding"]["kernel"], device).permute(3, 2, 0, 1).contiguous())
         self.register_buffer("patch_b", _orbax_to_torch_f32(img_p["embedding"]["bias"], device).contiguous())
@@ -729,11 +731,13 @@ class _Pi05PrefixCore(nn.Module):
         return torch.cat((x_img, x_txt), dim=0)
 
     def forward(self, images_nchw_f32: torch.Tensor, tok_ids: torch.Tensor, pre_len: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        h = self._encode_tokens(images_nchw_f32, tok_ids)
+        x_sd = self._encode_tokens(images_nchw_f32, tok_ids)
+        valid_mask = (self.prefix_idx < pre_len).unsqueeze(-1)
+        x_sd = torch.where(valid_mask, x_sd, 0.0)
         cu_seq = torch.cat((self.zero_i32, pre_len), dim=0)
         k_list, v_list = [], []
         for blk in self.llm_blocks:
-            h, k, v = blk(h, self.prefix_cos, self.prefix_sin, cu_seq)
+            x_sd, k, v = blk(x_sd, self.prefix_cos, self.prefix_sin, cu_seq, valid_mask)
             k_list.append(k)
             v_list.append(v)
         return torch.stack(k_list, dim=0), torch.stack(v_list, dim=0)
