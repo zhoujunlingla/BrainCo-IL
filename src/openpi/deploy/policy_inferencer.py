@@ -18,6 +18,27 @@ from openpi.deploy.protocol import send_frame
 from openpi.policies.brainco_cameras import resolve_camera_bindings
 
 
+
+def _maybe_prefer_cpu_jax_for_fast_pi05(checkpoint: Path) -> None:
+    import os  # noqa: PLC0415
+    if os.environ.get("BRAINCO_IL_FAST", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    cfg_path = checkpoint / "train_config.yaml"
+    if not cfg_path.is_file():
+        return
+    try:
+        txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return
+    is_pi05 = any(k in txt for k in ("model_type: pi05", "model_type: 'pi05'", "pi05: true"))
+    has_2b = ("paligemma_variant: gemma_2b" in txt and "gemma_2b_lora" not in txt)
+    has_300m = ("action_expert_variant: gemma_300m" in txt and "gemma_300m_lora" not in txt)
+    if is_pi05 and has_2b and has_300m:
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(Path.home() / ".cache" / "brainco_il_rba_inductor"))
+        os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+
+
 class _ValidateImages:
     def __call__(self, data: dict[str, Any]) -> dict[str, Any]:
         for key in (
@@ -29,6 +50,27 @@ class _ValidateImages:
             if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
                 raise ValueError(f"{key} must be RGB uint8 HWC, got {image.shape}/{image.dtype}")
         return data
+
+
+def _read_training_time_rtc_meta(checkpoint: Path) -> dict[str, Any]:
+    """Read the checkpoint capability without importing model or training code."""
+    import yaml  # noqa: PLC0415
+
+    def fields(node):
+        return node.get("fields", node) if isinstance(node, dict) else {}
+
+    for root in (checkpoint, checkpoint.parent):
+        path = root / "train_config.yaml"
+        if path.is_file():
+            payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            train = fields(payload.get("train_config", payload))
+            model = fields(train.get("model"))
+            rtc = fields(model.get("training_time_rtc"))
+            if rtc.get("enabled") is True:
+                return {"enabled": True, "max_delay": int(rtc.get("max_delay", 16)),
+                        "clean_time": float(rtc.get("clean_time", 0.0))}
+            break
+    return {"enabled": False}
 
 
 def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> None:
@@ -53,22 +95,32 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
         try:
             if message_type == "DESCRIBE":
                 strategies = list(contract.get("inference_strategies", ["standard"]))
+                caps = {
+                    "inference_strategies": strategies,
+                    "rtc_modes": ["guided"] if "rtc" in strategies else [],
+                    "rtc_schedules": ["exp"] if "rtc" in strategies else [],
+                }
+                if "rtc" in strategies:
+                    tt_rtc = _read_training_time_rtc_meta(checkpoint)
+                    if tt_rtc["enabled"]:
+                        caps.update(
+                            rtc_modes=["training_time_hard_prefix", "guided"],
+                            rtc_default_mode="training_time_hard_prefix",
+                            rtc_max_delay_steps=int(tt_rtc["max_delay"]),
+                        )
                 send_frame(
                     protocol_out,
                     {
                         "type": "CONTRACT",
                         "contract": contract,
-                        "capabilities": {
-                            "inference_strategies": strategies,
-                            "rtc_modes": ["guided"] if "rtc" in strategies else [],
-                            "rtc_schedules": ["exp"] if "rtc" in strategies else [],
-                        },
+                        "capabilities": caps,
                     },
                 )
             elif message_type == "LOAD":
                 if policy is None:
                     # Keep DESCRIBE lightweight: importing JAX/model modules is
                     # intentionally delayed until the LOAD phase.
+                    _maybe_prefer_cpu_jax_for_fast_pi05(checkpoint)
                     from openpi import transforms  # noqa: PLC0415
                     from openpi.policies import policy_config  # noqa: PLC0415
                     from openpi.training import config_io  # noqa: PLC0415
@@ -116,7 +168,7 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
                     result = policy.infer(observation)
                 if inference_strategy == "rtc" and not rtc_warmed:
                     # The first request has no previous chunk.  Compile the RTC
-                    # VJP path before the first chunk is released to the actor,
+                    # mode selected at LOAD before releasing the first chunk,
                     # while startup is still stationary, and discard its output.
                     policy.infer_rtc(
                         observation,
@@ -229,7 +281,12 @@ def _parse_inference_config(payload: Any, policy, train_config):
     from openpi.policies.rtc import RTCConfig  # noqa: PLC0415
 
     rtc_payload = dict(payload.get("rtc", {}) or {})
+    training_rtc = getattr(train_config.model, "training_time_rtc", None)
+    enabled = getattr(training_rtc, "enabled", False)
     rtc_config = RTCConfig(
+        mode=str(rtc_payload.get("mode", "auto")),
+        max_delay_steps=training_rtc.max_delay if enabled else rtc_payload.get("max_delay_steps"),
+        clean_time=training_rtc.clean_time if enabled else float(rtc_payload.get("clean_time", 0.0)),
         prefix_horizon=int(rtc_payload.get("prefix_horizon", 8)),
         max_guidance_weight=float(rtc_payload.get("max_guidance_weight", 5.0)),
         schedule=str(rtc_payload.get("schedule", "exp")),
@@ -238,6 +295,9 @@ def _parse_inference_config(payload: Any, policy, train_config):
     initial_delay_steps = int(rtc_payload.get("initial_delay_steps", 0))
     if initial_delay_steps < 0:
         raise ValueError("RTC initial_delay_steps must be >= 0")
+    if rtc_config.mode == "training_time_hard_prefix" or (rtc_config.mode == "auto" and enabled):
+        if rtc_config.max_delay_steps is not None and initial_delay_steps > rtc_config.max_delay_steps:
+            raise ValueError("RTC initial_delay_steps exceeds max_delay_steps")
     return strategy, rtc_config, initial_delay_steps
 
 

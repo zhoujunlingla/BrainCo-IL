@@ -8,6 +8,7 @@ import numpy as np
 
 from openpi import transforms as _transforms
 from openpi.models import model as _model
+from openpi.models.rtc_training import build_hard_prefix_mask
 from openpi.policies.rtc import RTCConfig
 from openpi.policies.rtc import build_exp_prefix_weights
 from openpi.shared import array_typing as at
@@ -37,6 +38,9 @@ class Policy:
         # split model state or allocate RTC compilation state.
         self._rtc_sampler_method = rtc_sampler if callable(rtc_sampler) else None
         self._sample_actions_rtc = None
+        self._training_time_rtc = getattr(model, "training_time_rtc", None)
+        self._prefix_sampler_method = getattr(model, "sample_actions_rtc_prefix", None)
+        self._sample_actions_rtc_prefix = None
         self._action_horizon = int(model.action_horizon)
         self._action_dim = int(model.action_dim)
         self._rng = rng or jax.random.key(0)
@@ -77,13 +81,21 @@ class Policy:
         rtc_config: RTCConfig,
         noise: np.ndarray | None = None,
     ) -> dict:
-        """Infer with guided RTC while preserving the ordinary ``infer`` path."""
-
-        if self._rtc_sampler_method is None:
-            raise RuntimeError("this policy model does not support guided RTC")
-        if self._sample_actions_rtc is None:
-            self._sample_actions_rtc = nnx_utils.module_jit(self._rtc_sampler_method)
+        """Apply the checkpoint default unless the caller selects an explicit RTC mode."""
         rtc_config.validate(self._action_horizon)
+        mode = rtc_config.mode if rtc_config.mode != "auto" else self.default_rtc_mode
+        hard = mode == "training_time_hard_prefix"
+        if hard:
+            rtc_config.validate_delay(inference_delay, self._training_time_rtc)
+            if not callable(self._prefix_sampler_method):
+                raise RuntimeError("this policy model does not support hard prefix RTC")
+            if self._sample_actions_rtc_prefix is None:
+                self._sample_actions_rtc_prefix = nnx_utils.module_jit(self._prefix_sampler_method)
+        else:
+            if self._rtc_sampler_method is None:
+                raise RuntimeError("this policy model does not support guided RTC")
+            if self._sample_actions_rtc is None:
+                self._sample_actions_rtc = nnx_utils.module_jit(self._rtc_sampler_method)
 
         previous_actions = np.asarray(previous_actions, dtype=np.float32)
         if previous_actions.ndim != 2 or previous_actions.shape[1] != self._action_dim:
@@ -104,16 +116,19 @@ class Policy:
         available = min(transformed_previous.shape[0], self._action_horizon)
         padded_previous = np.zeros((self._action_horizon, self._action_dim), dtype=np.float32)
         padded_previous[:available] = transformed_previous[:available]
-        prefix_weights = build_exp_prefix_weights(
-            action_horizon=self._action_horizon,
-            inference_delay=inference_delay,
-            prefix_horizon=rtc_config.prefix_horizon,
-            available_prefix_steps=available,
-        )
+        if hard:
+            prefix_mask, eff_delay = build_hard_prefix_mask(self._action_horizon, inference_delay, available)
+        else:
+            prefix_weights = build_exp_prefix_weights(
+                action_horizon=self._action_horizon,
+                inference_delay=inference_delay,
+                prefix_horizon=rtc_config.prefix_horizon,
+                available_prefix_steps=available,
+            )
 
         inputs = jax.tree.map(lambda value: jnp.asarray(value)[np.newaxis, ...], inputs)
         previous_batch = jnp.asarray(padded_previous)[None, ...]
-        weights_batch = jnp.asarray(prefix_weights)[None, ...]
+        mask_batch = jnp.asarray(prefix_mask if hard else prefix_weights)[None, ...]
         self._rng, sample_rng = jax.random.split(self._rng)
 
         sample_kwargs = dict(self._sample_kwargs)
@@ -125,20 +140,33 @@ class Policy:
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        actions = self._sample_actions_rtc(
-            sample_rng,
-            observation,
-            previous_batch,
-            weights_batch,
-            max_guidance_weight=rtc_config.max_guidance_weight,
-            **sample_kwargs,
-        )
+        if hard:
+            clean_time = rtc_config.clean_time
+            if getattr(self._training_time_rtc, "enabled", False):
+                clean_time = self._training_time_rtc.clean_time
+            actions = self._sample_actions_rtc_prefix(
+                sample_rng, observation, previous_batch, mask_batch, clean_time=clean_time, **sample_kwargs
+            )
+        else:
+            actions = self._sample_actions_rtc(
+                sample_rng,
+                observation,
+                previous_batch,
+                mask_batch,
+                max_guidance_weight=rtc_config.max_guidance_weight,
+                **sample_kwargs,
+            )
         model_time = time.monotonic() - start_time
 
         outputs = {"state": inputs["state"], "actions": actions}
         outputs = jax.tree.map(lambda value: np.asarray(value[0, ...]), outputs)
         outputs = self._output_transform(outputs)
+        if hard and eff_delay > 0:
+            outputs["actions"] = np.array(outputs["actions"], copy=True)
+            outputs["actions"][:eff_delay] = previous_actions[:eff_delay]
         outputs["policy_timing"] = {
+            "rtc_mode": mode,
+            **({"rtc_effective_delay_steps": eff_delay} if hard else {}),
             "infer_ms": model_time * 1000,
             "rtc_inference_delay_steps": int(inference_delay),
             "rtc_prefix_steps": int(available),
@@ -146,8 +174,12 @@ class Policy:
         return outputs
 
     @property
+    def default_rtc_mode(self) -> str:
+        return "training_time_hard_prefix" if getattr(self._training_time_rtc, "enabled", False) else "guided"
+
+    @property
     def supports_rtc(self) -> bool:
-        return self._rtc_sampler_method is not None
+        return self._rtc_sampler_method is not None or callable(self._prefix_sampler_method)
 
     @property
     def metadata(self) -> dict[str, Any]:

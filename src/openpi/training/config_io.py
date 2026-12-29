@@ -19,6 +19,7 @@ from openpi.deploy.contract import resolve_dataset_interface
 from openpi.models import act_config
 from openpi.models import diffusion_config
 from openpi.models import pi0_config
+from openpi.models.rtc_training import TrainingTimeRTCConfig
 from openpi.policies import brainco_policy
 from openpi.policies.brainco_cameras import resolve_camera_bindings
 from openpi.training import config as training_config
@@ -241,6 +242,10 @@ def _from_experiment_payload(payload: dict[str, Any], path: Path) -> training_co
 
     model_overrides = dict(payload.get("model", {}) or {})
     if base == "pi05":
+        if "training_time_rtc" in model_overrides:
+            model_overrides["training_time_rtc"] = TrainingTimeRTCConfig.from_mapping(
+                model_overrides["training_time_rtc"], action_horizon=action_horizon
+            )
         model = pi0_config.Pi0Config(
             action_dim=action_dim,
             action_horizon=action_horizon,

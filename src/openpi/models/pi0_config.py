@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from typing_extensions import override
 
 from openpi.models import model as _model
+from openpi.models.rtc_training import TrainingTimeRTCConfig
 import openpi.models.gemma as _gemma
 from openpi.shared import array_typing as at
 
@@ -32,8 +33,13 @@ class Pi0Config(_model.BaseModelConfig):
     pi05: bool = False
     # 该字段不由模型直接读取,而是由 ModelTransformFactory 用于构建输入变换.
     discrete_state_input: bool = None  # type: ignore
+    training_time_rtc: TrainingTimeRTCConfig = dataclasses.field(default_factory=TrainingTimeRTCConfig)
 
     def __post_init__(self):
+        rtc = TrainingTimeRTCConfig.from_mapping(self.training_time_rtc, action_horizon=self.action_horizon)
+        if rtc.enabled and self.pi05 is not True:
+            raise ValueError("training_time_rtc requires pi05=True")
+        object.__setattr__(self, "training_time_rtc", rtc)
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
